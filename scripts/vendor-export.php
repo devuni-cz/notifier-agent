@@ -24,6 +24,9 @@ declare(strict_types=1);
  *               <to>/packages/devuni/notifier-agent).
  *   --php       Lowest PHP version the target runs, e.g. 8.1 or 8.5.
  *   --laravel   Major Laravel version of the target, e.g. 8 or 9.
+ *   --lint-php  PHP binary to lint the copy with. It must be the target's PHP
+ *               version (e.g. php82 for --php=8.2): a newer PHP accepts syntax
+ *               the target cannot parse. Defaults to the PHP running this script.
  *   --dry-run   Report what would happen, write nothing.
  *
  * Every transformation below mirrors one that the hand-made July copy performed;
@@ -51,6 +54,7 @@ final class VendorExport
         private int $laravelMajor,
         private bool $dryRun,
         private string $version,
+        private string $lintPhp,
     ) {}
 
     public static function fromArgv(array $argv): self
@@ -109,6 +113,7 @@ final class VendorExport
             $laravel,
             isset($args['dry-run']),
             self::detectVersion($root),
+            $args['lint-php'] ?? PHP_BINARY,
         );
     }
 
@@ -143,6 +148,14 @@ final class VendorExport
 
         $this->verify($written);
 
+        if ($this->warnings !== []) {
+            $this->line('');
+            $this->line('Verification failed - nothing written.');
+            $this->summary();
+
+            return 1;
+        }
+
         if ($this->dryRun) {
             $this->line('');
             $this->line('Dry run - nothing written. Transformations that would apply:');
@@ -173,7 +186,7 @@ final class VendorExport
         $this->line('  4. set NOTIFIER_URL, NOTIFIER_BACKUP_CODE and NOTIFIER_BACKUP_PASSWORD in .env');
         $this->line('  5. php artisan notifier:check');
 
-        return $this->warnings === [] ? 0 : 1;
+        return 0;
     }
 
     private static function detectVersion(string $root): string
@@ -294,9 +307,26 @@ final class VendorExport
             // The trimmed character lists are ASCII throughout, so these are exact
             // equivalents rather than approximations.
             $contents = preg_replace('/\bmb_(trim|ltrim|rtrim)\(/', '$1(', $contents) ?? $contents;
+
+            // `new Foo()->bar()` needs PHP 8.4; older parsers need `(new Foo())->bar()`.
+            $contents = $this->parenthesizeNewExpressions($contents);
+
+            // Asymmetric visibility is PHP 8.4. Plain public keeps every read and
+            // write working; only the compile-time write guard is lost.
+            $contents = preg_replace('/\bpublic\s+(?:private|protected)\(set\)\s+/', 'public ', $contents) ?? $contents;
+
+            $contents = $this->replaceFunctionsFromPhp84($relative, $contents);
         }
 
         if (version_compare($this->phpVersion, '8.3', '<')) {
+            // Typed class constants are PHP 8.3. The type is only a declaration;
+            // the values stay the same, so dropping it changes nothing at runtime.
+            $contents = preg_replace(
+                '/^(\s*(?:(?:final|public|protected|private)\s+)*const\s+)(?!(?:[A-Z][A-Z0-9_]*)\s*=)[\\\\\w?|]+\s+(?=[A-Za-z_]\w*\s*=)/m',
+                '$1',
+                $contents
+            ) ?? $contents;
+
             // mb_str_pad has no pre-8.3 equivalent that stays multibyte-correct,
             // so pad explicitly by character count.
             $contents = str_replace(
@@ -311,6 +341,10 @@ final class VendorExport
         }
 
         // --- Laravel version downgrades ---------------------------------------
+        if ($this->laravelMajor < 11) {
+            $contents = $this->retryRawGuzzleTransferErrors($relative, $contents);
+        }
+
         if ($this->laravelMajor < 9) {
             $contents = $this->downgradeToLaravel8($relative, $contents);
         }
@@ -320,6 +354,81 @@ final class VendorExport
         }
 
         return $contents;
+    }
+
+    /**
+     * PHP 8.4 functions and classes, one call site each, rewritten to code that
+     * PHP 8.1+ has. verify() rejects any call site that is not covered here.
+     */
+    private function replaceFunctionsFromPhp84(string $relative, string $contents): string
+    {
+        if ($relative === 'src/Services/Zip/PhpZipCreator.php') {
+            $contents = str_replace(
+                "        return array_any(\$excludedFiles, fn (\$skip): bool => \$relativePath === \$skip || str_starts_with(\$relativePath, \$skip.'/'));",
+                "        foreach (\$excludedFiles as \$skip) {\n"
+                ."            if (\$relativePath === \$skip || str_starts_with(\$relativePath, \$skip.'/')) {\n"
+                ."                return true;\n"
+                ."            }\n"
+                ."        }\n\n"
+                .'        return false;',
+                $contents
+            );
+        }
+
+        if ($relative === 'src/Services/Stream/WriteLimitFilter.php') {
+            // StreamBucket is PHP 8.4; before that the bucket is a stdClass and the
+            // instanceof check would be false, so the filter would drop every write.
+            $contents = str_replace(
+                'while (($bucket = stream_bucket_make_writeable($in)) instanceof StreamBucket) {',
+                'while (is_object($bucket = stream_bucket_make_writeable($in))) {',
+                $contents
+            );
+            $contents = preg_replace('/^use StreamBucket;\R/m', '', $contents) ?? $contents;
+        }
+
+        return $contents;
+    }
+
+    /**
+     * Before Laravel 11 the HTTP client wraps only Guzzle's ConnectException, so a
+     * transfer error mid-request (send/recv failure, partial transfer) arrives as a
+     * raw Guzzle RequestException. That is a RuntimeException, which sendChunk()
+     * treats as final - a flaky network would fail the backup instead of retrying.
+     */
+    private function retryRawGuzzleTransferErrors(string $relative, string $contents): string
+    {
+        if ($relative !== 'src/Services/ChunkedUploadService.php') {
+            return $contents;
+        }
+
+        $guard = "            } catch (RuntimeException \$e) {\n                throw \$e;\n";
+
+        if (mb_substr_count($contents, $guard) !== 1) {
+            $this->warnings[] = "{$relative}: the chunk retry guard changed; re-check the TransferException retry.";
+
+            return $contents;
+        }
+
+        $contents = str_replace(
+            $guard,
+            "            } catch (TransferException \$e) {\n                \$lastException = \$e;\n".$guard,
+            $contents
+        );
+
+        return $this->addImport($contents, 'GuzzleHttp\\Exception\\TransferException');
+    }
+
+    /**
+     * Wrap `new Foo(...)` in parentheses wherever a member access or call follows it,
+     * which PHP before 8.4 cannot parse without them.
+     */
+    private function parenthesizeNewExpressions(string $contents): string
+    {
+        return preg_replace(
+            '/\bnew\s+\\\\?[A-Z][\w\\\\]*\s*(\((?:[^()]++|(?1))*\))(?=\s*(?:\?->|->|::))/',
+            '($0)',
+            $contents
+        ) ?? $contents;
     }
 
     /**
@@ -527,11 +636,28 @@ final class VendorExport
     /** @param array<string, string> $written */
     private function verify(array $written): void
     {
+        $lintVersion = $this->lintVersion();
+        if ($lintVersion !== $this->phpVersion) {
+            $this->warnings[] = "Linting with PHP {$lintVersion}, but the target runs PHP {$this->phpVersion}. "
+                .'Pass --lint-php=<path to a PHP '.$this->phpVersion.' binary>.';
+        }
+
         $modern = [
             'mb_trim(' => 'PHP 8.4',
             'mb_ltrim(' => 'PHP 8.4',
             'mb_rtrim(' => 'PHP 8.4',
+            'mb_ucfirst(' => 'PHP 8.4',
+            'mb_lcfirst(' => 'PHP 8.4',
+            'array_any(' => 'PHP 8.4',
+            'array_all(' => 'PHP 8.4',
+            'array_find(' => 'PHP 8.4',
+            'array_find_key(' => 'PHP 8.4',
+            'http_get_last_response_headers(' => 'PHP 8.4',
+            'StreamBucket' => 'PHP 8.4',
             'mb_str_pad(' => 'PHP 8.3',
+            'json_validate(' => 'PHP 8.3',
+            'str_increment(' => 'PHP 8.3',
+            'str_decrement(' => 'PHP 8.3',
         ];
 
         foreach ($written as $relative => $contents) {
@@ -572,10 +698,21 @@ final class VendorExport
         }
 
         file_put_contents($tmp, $contents);
-        exec(escapeshellarg(PHP_BINARY).' -l '.escapeshellarg($tmp).' 2>&1', $output, $status);
+        exec(escapeshellarg($this->lintPhp).' -l '.escapeshellarg($tmp).' 2>&1', $output, $status);
         unlink($tmp);
 
         return $status === 0 ? null : mb_trim(implode(' ', $output));
+    }
+
+    private function lintVersion(): string
+    {
+        exec(escapeshellarg($this->lintPhp).' -v 2>&1', $output, $status);
+
+        if ($status !== 0 || preg_match('/^PHP (\d+\.\d+)\./', $output[0] ?? '', $m) !== 1) {
+            self::fail("Cannot run the lint PHP: {$this->lintPhp}");
+        }
+
+        return $m[1];
     }
 
     private function readme(): string
@@ -584,12 +721,20 @@ final class VendorExport
 
         if (version_compare($this->phpVersion, '8.4', '<')) {
             $transforms[] = '-   `mb_trim` / `mb_ltrim` / `mb_rtrim` (PHP 8.4) -> `trim` / `ltrim` / `rtrim`. The trimmed character lists are ASCII, so these are exact equivalents.';
+            $transforms[] = '-   `new Foo()->bar()` (PHP 8.4) -> `(new Foo())->bar()`.';
+            $transforms[] = '-   `public private(set)` properties (PHP 8.4) -> `public`. Reads and writes behave the same; only the write guard is gone.';
+            $transforms[] = '-   `array_any()` (PHP 8.4) in `PhpZipCreator` -> a `foreach` loop.';
+            $transforms[] = '-   `WriteLimitFilter` no longer checks `instanceof StreamBucket` (PHP 8.4); older PHP hands out a `stdClass` bucket.';
         }
         if (version_compare($this->phpVersion, '8.3', '<')) {
+            $transforms[] = '-   Typed class constants (PHP 8.3) lose their type declaration; the values are unchanged.';
             $transforms[] = '-   `mb_str_pad` (PHP 8.3) -> explicit padding by character count, so multibyte labels stay aligned.';
         }
         if (version_compare($this->phpVersion, '8.2', '<')) {
             $transforms[] = '-   `STATUS_*` constants moved out of `RendersReportTrait` into `Interfaces\\ReportStatusInterface` (constants in traits need PHP 8.2). Every command implements it, so `self::STATUS_*` still resolves.';
+        }
+        if ($this->laravelMajor < 11) {
+            $transforms[] = '-   `ChunkedUploadService::sendChunk()` also retries raw Guzzle `TransferException`s, which this Laravel version does not wrap in `ConnectionException`.';
         }
         if ($this->laravelMajor < 9) {
             $transforms[] = '-   `Rule::enum()` -> `Rule::in()` over the enum\'s own cases, and the message key moves from `type.enum` to `type.in`.';
@@ -613,7 +758,7 @@ final class VendorExport
         **Do not edit these files.** Re-run the exporter after every upstream release:
 
         ```bash
-        php scripts/vendor-export.php --to=<this project> --php={$this->phpVersion} --laravel={$this->laravelMajor}
+        php scripts/vendor-export.php --to=<this project> --php={$this->phpVersion} --laravel={$this->laravelMajor} --lint-php=<PHP {$this->phpVersion} binary>
         ```
 
         The composer package requires PHP 8.4+ and Laravel 12-13, which this project cannot

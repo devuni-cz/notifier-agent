@@ -56,10 +56,11 @@ php artisan notifier:check
 Sites that cannot run PHP 8.4 / Laravel 12 get a vendored copy: the source is exported into the project and loaded through PSR-4, with no composer dependency.
 
 ```bash
-php scripts/vendor-export.php --to=/path/to/site --php=8.2 --laravel=8
+php scripts/vendor-export.php --to=/path/to/site --php=8.2 --laravel=8 --lint-php=/path/to/php8.2
 ```
 
--   It applies only the rewrites the target needs (`mb_*` below PHP 8.4, trait constants below 8.2, `Rule::enum`, `validated($key)`, `connectTimeout()` and keyed `json()` below Laravel 9).
+-   It applies only the rewrites the target needs: PHP 8.4 syntax and functions (`new Foo()->bar()`, `private(set)`, `mb_trim`, `array_any`, `StreamBucket`), typed constants below 8.3, trait constants below 8.2, `Rule::enum`, `validated($key)`, `connectTimeout()` and keyed `json()` below Laravel 9.
+-   It lints the copy with `--lint-php`, which must be the target's PHP version: a newer PHP accepts syntax the target cannot parse.
 -   It drops `notifier:install` (it needs `laravel/prompts`) and stamps the version into `NotifierServiceProvider::VERSION`.
 -   It lints the result and writes nothing if anything could not be rewritten. Add `--dry-run` to check only.
 -   Re-run it after each release. The copy is a build artifact, don't edit it by hand. PHP 8.0 is not supported.
