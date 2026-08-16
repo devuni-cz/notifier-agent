@@ -51,6 +51,19 @@ php artisan notifier:check
 -   A new Laravel app has no `backup` log channel. Add one to `config/logging.php`, or logs go to `daily`.
 -   Publish the config only to change exclusions: `php artisan vendor:publish --tag=notifier-config`.
 
+## Legacy sites (Laravel 8-11)
+
+Sites that cannot run PHP 8.4 / Laravel 12 get a vendored copy: the source is exported into the project and loaded through PSR-4, with no composer dependency.
+
+```bash
+php scripts/vendor-export.php --to=/path/to/site --php=8.2 --laravel=8
+```
+
+-   It applies only the rewrites the target needs (`mb_*` below PHP 8.4, trait constants below 8.2, `Rule::enum`, `validated($key)`, `connectTimeout()` and keyed `json()` below Laravel 9).
+-   It drops `notifier:install` (it needs `laravel/prompts`) and stamps the version into `NotifierServiceProvider::VERSION`.
+-   It lints the result and writes nothing if anything could not be rewritten. Add `--dry-run` to check only.
+-   Re-run it after each release. The copy is a build artifact, don't edit it by hand. PHP 8.0 is not supported.
+
 ## Scheduling
 
 Pick one mode:
